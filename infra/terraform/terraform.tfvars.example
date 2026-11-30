@@ -1,10 +1,9 @@
 # Copy to terraform.tfvars (git-ignored) for running Terraform on your laptop.
-# Jenkins does not use this file: it sets TF_VAR_postgres_password and
-# TF_VAR_jwt_secret from Jenkins credentials.
+# Jenkins does not use this file: it passes TF_VAR_admin_cidrs with the lab
+# PC's public IP.
 location       = "eastasia"
 dns_name_label = "queueless-app"
-dockerhub_user = "danit778"
-image_tag      = "latest"
+vm_size        = "Standard_B2ats_v2"
 
-postgres_password = "change-me"
-jwt_secret        = "change-me-to-a-random-string-of-32-or-more-chars"
+# Your own public IP, so you can SSH in (find it with: curl https://api.ipify.org).
+admin_cidrs = ["203.0.113.10/32"]

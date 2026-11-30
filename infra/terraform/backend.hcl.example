@@ -4,4 +4,4 @@
 resource_group_name  = "queueless-tfstate-rg"
 storage_account_name = "queuelesstfstate23007"
 container_name       = "tfstate"
-key                  = "queueless-aci.tfstate"
+key                  = "queueless-vm.tfstate"

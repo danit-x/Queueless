@@ -1,29 +1,29 @@
 // QueueLess — Azure CD pipeline (Jenkins declarative pipeline, Groovy).
 //
-//   CI:  GitHub -> test -> build images -> push to Docker Hub      (Jenkinsfile)
-//   CD:  Docker Hub -> Terraform -> Azure Container Instances    (this file)
+//   CI:  GitHub -> test -> build images -> push to Docker Hub          (Jenkinsfile)
+//   CD:  Terraform -> Azure VM,  Ansible -> Docker Hub images on it    (this file)
 //
-// Terraform (infra/terraform) creates one ACI container group that pulls the
-// Docker Hub images and serves the app at
-//   http://<DNS_NAME_LABEL>.<AZURE_LOCATION>.azurecontainer.io
+//   Terraform (infra/terraform)  creates the network, firewall, public IP and VM.
+//   Ansible   (infra/ansible)    installs Docker and runs docker-compose.prod.yml
+//                                with the Docker Hub images.
 //
-// Terraform runs inside the official hashicorp/terraform image, so nothing has
-// to be installed on the lab agent (no sudo there).
+// The app is served at http://<DNS_NAME_LABEL>.<AZURE_LOCATION>.cloudapp.azure.com
 //
-// Jenkins credentials (Secret text) needed — see docs/azure-setup.md:
-//   queueless-azure-client-id, queueless-azure-client-secret,
-//   queueless-azure-tenant-id, queueless-azure-subscription-id,
-//   queueless-postgres-password, queueless-jwt-secret
+// Terraform and Ansible both run inside containers on the Rootless Docker
+// agent, so nothing has to be installed on the lab PC (no sudo there).
 //
-// COST: a running container group uses student credit every hour.
-// Run with ACTION=destroy after the demo.
+// Jenkins credentials needed — see docs/azure-setup.md:
+//   Secret text:   queueless-azure-client-id, queueless-azure-client-secret,
+//                  queueless-azure-tenant-id, queueless-azure-subscription-id,
+//                  queueless-postgres-password, queueless-jwt-secret
+//   SSH key:       queueless-azure-ssh-key  (user azureuser)
 
 pipeline {
   agent { label 'rootless-docker' }
 
   options {
     buildDiscarder(logRotator(numToKeepStr: '15'))
-    timeout(time: 30, unit: 'MINUTES')
+    timeout(time: 40, unit: 'MINUTES')
     disableConcurrentBuilds()
   }
 
@@ -34,15 +34,15 @@ pipeline {
 
   parameters {
     choice(name: 'ACTION', choices: ['apply', 'plan', 'destroy'],
-      description: 'apply = deploy, plan = show changes only, destroy = delete everything in Azure (stops the cost).')
+      description: 'apply = create/update the VM and deploy, plan = show Terraform changes only, destroy = delete the VM and everything with it.')
     string(name: 'DOCKERHUB_USER', defaultValue: 'danit778',
       description: 'Docker Hub account that holds the images.')
     string(name: 'IMAGE_TAG', defaultValue: 'latest',
       description: 'Image tag to deploy: latest, or an older one like jenkins-3-e4b86c8 to roll back.')
     choice(name: 'AZURE_LOCATION', choices: ['eastasia', 'malaysiawest', 'koreacentral', 'uaenorth', 'southafricanorth'],
-      description: 'Regions allowed by the Azure for Students policy.')
+      description: 'Regions allowed by the Azure for Students policy. Standard_B2ats_v2 is offered in eastasia.')
     string(name: 'DNS_NAME_LABEL', defaultValue: 'queueless-app',
-      description: 'App URL becomes http://<label>.<location>.azurecontainer.io')
+      description: 'App URL becomes http://<label>.<location>.cloudapp.azure.com')
     string(name: 'TFSTATE_RG', defaultValue: 'queueless-tfstate-rg',
       description: 'Resource group of the Terraform state storage account.')
     string(name: 'TFSTATE_ACCOUNT', defaultValue: 'queuelesstfstate23007',
@@ -51,16 +51,13 @@ pipeline {
 
   environment {
     TF_IMAGE         = 'hashicorp/terraform:1.17.2'
+    ANSIBLE_IMAGE    = 'queueless-ansible:2.18'
     TF_DIR           = 'infra/terraform'
     TF_IN_AUTOMATION = 'true'
     TF_INPUT         = 'false'
 
-    TF_VAR_dockerhub_user = "${params.DOCKERHUB_USER}"
-    TF_VAR_image_tag      = "${params.IMAGE_TAG}"
     TF_VAR_location       = "${params.AZURE_LOCATION}"
     TF_VAR_dns_name_label = "${params.DNS_NAME_LABEL}"
-
-    APP_URL = "http://${params.DNS_NAME_LABEL}.${params.AZURE_LOCATION}.azurecontainer.io"
   }
 
   stages {
@@ -72,6 +69,14 @@ pipeline {
             error('Set TFSTATE_ACCOUNT (the Terraform state storage account) in "Build with Parameters".')
           }
           currentBuild.description = "${params.ACTION} ${params.IMAGE_TAG}"
+
+          // Only this agent's public IP may reach SSH on the VM.
+          def ip = sh(returnStdout: true, script: 'curl -fsS --max-time 15 https://api.ipify.org').trim()
+          if (!(ip ==~ /\d{1,3}(\.\d{1,3}){3}/)) {
+            error("Could not detect this agent's public IPv4 address (got '${ip}').")
+          }
+          env.TF_VAR_admin_cidrs = "[\"${ip}/32\"]"
+          echo "SSH on the VM will be allowed from ${ip}/32"
         }
       }
     }
@@ -83,7 +88,7 @@ pipeline {
             tf("init -backend-config=resource_group_name=${params.TFSTATE_RG} " +
                "-backend-config=storage_account_name=${params.TFSTATE_ACCOUNT} " +
                "-backend-config=container_name=tfstate " +
-               "-backend-config=key=queueless-aci.tfstate")
+               "-backend-config=key=queueless-vm.tfstate")
             tf('validate')
           }
         }
@@ -107,9 +112,46 @@ pipeline {
           withAzure {
             tf('apply tfplan')
             if (params.ACTION == 'apply') {
-              tf('output')
+              env.VM_IP    = tfOutput('public_ip')
+              env.VM_USER  = tfOutput('admin_username')
+              env.APP_URL  = tfOutput('app_url')
+              echo "VM ${env.VM_IP} -> ${env.APP_URL}"
             }
           }
+        }
+      }
+    }
+
+    stage('Ansible deploy') {
+      when { expression { params.ACTION == 'apply' } }
+      environment {
+        DOCKERHUB_USER = "${params.DOCKERHUB_USER}"
+        IMAGE_TAG      = "${params.IMAGE_TAG}"
+      }
+      steps {
+        // Cached after the first build; rebuilt only when infra/ansible/Dockerfile changes.
+        sh 'docker build -q -t "$ANSIBLE_IMAGE" infra/ansible'
+
+        withCredentials([
+          sshUserPrivateKey(credentialsId: 'queueless-azure-ssh-key', keyFileVariable: 'SSH_KEY'),
+          string(credentialsId: 'queueless-postgres-password', variable: 'POSTGRES_PASSWORD'),
+          string(credentialsId: 'queueless-jwt-secret',        variable: 'JWT_SECRET'),
+        ]) {
+          // "-e NAME" without a value copies the variable from this shell, so
+          // secrets never appear on the command line.
+          sh '''
+            docker run --rm \
+              -v "$WORKSPACE:/work:ro" \
+              -v "$SSH_KEY:/tmp/ssh_key:ro" \
+              -e ANSIBLE_CONFIG=/work/infra/ansible/ansible.cfg \
+              -e ANSIBLE_FORCE_COLOR=1 \
+              -e POSTGRES_PASSWORD -e JWT_SECRET \
+              -e DOCKERHUB_USER -e IMAGE_TAG \
+              -e CLIENT_ORIGIN="$APP_URL" \
+              "$ANSIBLE_IMAGE" \
+              -i "$VM_IP," -u "$VM_USER" --private-key /tmp/ssh_key \
+              site.yml
+          '''
         }
       }
     }
@@ -117,10 +159,9 @@ pipeline {
     stage('Smoke test') {
       when { expression { params.ACTION == 'apply' } }
       steps {
-        // ACI pulls three images and Postgres initialises the schema on first
-        // start, so allow a few minutes.
+        // Checks the app from outside Azure, through the public DNS name.
         sh '''
-          for i in $(seq 1 40); do
+          for i in $(seq 1 30); do
             body=$(curl -fsS "$APP_URL/api/health" 2>/dev/null || true)
             if echo "$body" | grep -q '"status":"ok"'; then
               echo "$body"
@@ -146,38 +187,42 @@ pipeline {
         if (params.ACTION == 'apply') {
           echo "Deployed ${params.IMAGE_TAG} to Azure: ${env.APP_URL}"
         } else if (params.ACTION == 'destroy') {
-          echo 'Azure resources destroyed.'
+          echo 'Azure VM and its resources destroyed.'
         }
       }
     }
   }
 }
 
-// Azure service principal for Terraform (read by the azurerm provider and backend),
-// plus the app secrets Terraform passes to the containers.
+// Azure service principal for Terraform (read by the azurerm provider and backend).
 def withAzure(Closure body) {
   withCredentials([
     string(credentialsId: 'queueless-azure-client-id',       variable: 'ARM_CLIENT_ID'),
     string(credentialsId: 'queueless-azure-client-secret',   variable: 'ARM_CLIENT_SECRET'),
     string(credentialsId: 'queueless-azure-tenant-id',       variable: 'ARM_TENANT_ID'),
     string(credentialsId: 'queueless-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
-    string(credentialsId: 'queueless-postgres-password',     variable: 'TF_VAR_postgres_password'),
-    string(credentialsId: 'queueless-jwt-secret',            variable: 'TF_VAR_jwt_secret'),
   ]) {
     body()
   }
 }
 
-// Run Terraform in a throw-away container. "-e NAME" without a value copies the
+// Terraform in a throw-away container. "-e NAME" without a value copies the
 // variable from this shell, so secrets never appear on the command line.
-def tf(String args) {
-  sh """
+def tfCmd(String args) {
+  return """
     docker run --rm \\
       -v "\$WORKSPACE:/work" -w "/work/\$TF_DIR" \\
       -e TF_IN_AUTOMATION -e TF_INPUT \\
       -e ARM_CLIENT_ID -e ARM_CLIENT_SECRET -e ARM_TENANT_ID -e ARM_SUBSCRIPTION_ID \\
-      -e TF_VAR_postgres_password -e TF_VAR_jwt_secret \\
-      -e TF_VAR_dockerhub_user -e TF_VAR_image_tag -e TF_VAR_location -e TF_VAR_dns_name_label \\
+      -e TF_VAR_location -e TF_VAR_dns_name_label -e TF_VAR_admin_cidrs \\
       "\$TF_IMAGE" ${args}
   """
+}
+
+def tf(String args) {
+  sh tfCmd(args)
+}
+
+def tfOutput(String name) {
+  return sh(returnStdout: true, script: tfCmd("output -raw ${name}")).trim()
 }

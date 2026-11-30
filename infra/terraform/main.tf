@@ -1,24 +1,17 @@
-# QueueLess on Azure Container Instances (ACI).
+# QueueLess on an Azure VM.
 #
-#   Docker Hub images  ->  Terraform  ->  one ACI container group
+#   Terraform (this folder)  creates the infrastructure: network, firewall,
+#                            public IP and an Ubuntu VM.
+#   Ansible (infra/ansible)  configures the VM: Docker, docker-compose.prod.yml,
+#                            secrets, and the Docker Hub images.
 #
-# The group runs the same three containers as docker-compose.prod.yml:
-#   frontend (nginx, public port 80)  ->  backend (Node API, :5000)  ->  db (PostgreSQL, :5432)
-#
-# Containers in one ACI group share a network namespace, so they reach each
-# other on 127.0.0.1 instead of Compose service names. Only port 80 is public.
-#
-# The database has no persistent volume (Azure Files does not support the
-# file ownership PostgreSQL needs). Data is lost whenever the group is
-# recreated, e.g. on every deploy of a new image tag. Fine for a demo; a real
-# deployment would use Azure Database for PostgreSQL instead.
+# Sized to stay inside the Azure free services that Azure for Students includes
+# (750 h/month of a small B-series Linux VM, 2 x 64 GiB P6 managed disks,
+# Standard public IPv4 hours). One VM running all month is about 744 h.
 
 locals {
-  fqdn          = "${var.dns_name_label}.${var.location}.azurecontainer.io"
-  app_url       = "http://${local.fqdn}"
-  db_name       = "queueless"
-  db_user       = "postgres"
-  use_hub_login = var.dockerhub_token != ""
+  fqdn    = "${var.dns_name_label}.${var.location}.cloudapp.azure.com"
+  app_url = "http://${local.fqdn}"
 }
 
 resource "azurerm_resource_group" "main" {
@@ -27,120 +20,118 @@ resource "azurerm_resource_group" "main" {
   tags     = var.tags
 }
 
-resource "azurerm_container_group" "app" {
-  name                = "${var.prefix}-aci"
+# --- Network -----------------------------------------------------------------
+
+resource "azurerm_virtual_network" "main" {
+  name                = "${var.prefix}-vnet"
+  address_space       = ["10.10.0.0/16"]
   location            = azurerm_resource_group.main.location
   resource_group_name = azurerm_resource_group.main.name
-  os_type             = "Linux"
-  ip_address_type     = "Public"
-  dns_name_label      = var.dns_name_label
-  restart_policy      = "Always"
+  tags                = var.tags
+}
+
+resource "azurerm_subnet" "app" {
+  name                 = "${var.prefix}-app-subnet"
+  resource_group_name  = azurerm_resource_group.main.name
+  virtual_network_name = azurerm_virtual_network.main.name
+  address_prefixes     = ["10.10.1.0/24"]
+}
+
+# Firewall: SSH only from the admin IPs (the lab PC that runs Jenkins/Ansible),
+# HTTP open to everyone. The API (5000) and PostgreSQL (5432) stay on the
+# Docker internal network on the VM and are never opened here.
+resource "azurerm_network_security_group" "app" {
+  name                = "${var.prefix}-nsg"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
   tags                = var.tags
 
-  exposed_port {
-    port     = 80
-    protocol = "TCP"
+  security_rule {
+    name                       = "allow-ssh-from-admin"
+    priority                   = 100
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "22"
+    source_address_prefixes    = var.admin_cidrs
+    destination_address_prefix = "*"
   }
 
-  dynamic "image_registry_credential" {
-    for_each = local.use_hub_login ? [1] : []
-    content {
-      server   = "index.docker.io"
-      username = var.dockerhub_user
-      password = var.dockerhub_token
-    }
+  security_rule {
+    name                       = "allow-http"
+    priority                   = 110
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "80"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+}
+
+resource "azurerm_subnet_network_security_group_association" "app" {
+  subnet_id                 = azurerm_subnet.app.id
+  network_security_group_id = azurerm_network_security_group.app.id
+}
+
+resource "azurerm_public_ip" "app" {
+  name                = "${var.prefix}-pip"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  allocation_method   = "Static"
+  sku                 = "Standard"
+  domain_name_label   = var.dns_name_label
+  tags                = var.tags
+}
+
+resource "azurerm_network_interface" "app" {
+  name                = "${var.prefix}-nic"
+  location            = azurerm_resource_group.main.location
+  resource_group_name = azurerm_resource_group.main.name
+  tags                = var.tags
+
+  ip_configuration {
+    name                          = "primary"
+    subnet_id                     = azurerm_subnet.app.id
+    private_ip_address_allocation = "Dynamic"
+    public_ip_address_id          = azurerm_public_ip.app.id
+  }
+}
+
+# --- Virtual machine ---------------------------------------------------------
+# A bare Ubuntu server with SSH-key login only. Everything on it is installed
+# by Ansible, not here.
+
+resource "azurerm_linux_virtual_machine" "app" {
+  name                            = "${var.prefix}-vm"
+  computer_name                   = "${var.prefix}-vm"
+  location                        = azurerm_resource_group.main.location
+  resource_group_name             = azurerm_resource_group.main.name
+  size                            = var.vm_size
+  admin_username                  = var.admin_username
+  disable_password_authentication = true
+  network_interface_ids           = [azurerm_network_interface.app.id]
+  tags                            = var.tags
+
+  admin_ssh_key {
+    username   = var.admin_username
+    public_key = file(var.ssh_public_key_path)
   }
 
-  # --- PostgreSQL ------------------------------------------------------------
-  container {
-    name   = "db"
-    image  = "postgres:16-alpine"
-    cpu    = 0.5
-    memory = 1
-
-    environment_variables = {
-      POSTGRES_USER = local.db_user
-      POSTGRES_DB   = local.db_name
-    }
-
-    secure_environment_variables = {
-      POSTGRES_PASSWORD = var.postgres_password
-    }
-
-    # schema.sql runs once, when the empty database is first initialised,
-    # the same way docker-compose.prod.yml mounts it.
-    volume {
-      name       = "db-init"
-      mount_path = "/docker-entrypoint-initdb.d"
-      read_only  = true
-      secret = {
-        "01-schema.sql" = filebase64("${path.module}/../../database/schema.sql")
-      }
-    }
+  # 64 GiB Premium SSD = a P6 disk, which the free services cover.
+  os_disk {
+    name                 = "${var.prefix}-osdisk"
+    caching              = "ReadWrite"
+    storage_account_type = "Premium_LRS"
+    disk_size_gb         = 64
   }
 
-  # --- Backend API -----------------------------------------------------------
-  container {
-    name   = "backend"
-    image  = "${var.dockerhub_user}/queueless-backend:${var.image_tag}"
-    cpu    = 0.5
-    memory = 0.5
-
-    environment_variables = {
-      NODE_ENV      = "production"
-      PORT          = "5000"
-      DATABASE_SSL  = "off"
-      CLIENT_ORIGIN = local.app_url
-      AUTO_MIGRATE  = "false"
-      TRUST_PROXY   = "true"
-    }
-
-    secure_environment_variables = {
-      DATABASE_URL = "postgresql://${local.db_user}:${urlencode(var.postgres_password)}@127.0.0.1:5432/${local.db_name}"
-      JWT_SECRET   = var.jwt_secret
-    }
-
-    # Until the database is ready the API exits and ACI restarts it
-    # (restart_policy = Always). These probes keep traffic away until then.
-    readiness_probe {
-      http_get {
-        path   = "/api/health"
-        port   = 5000
-        scheme = "http"
-      }
-      initial_delay_seconds = 20
-      period_seconds        = 10
-      failure_threshold     = 6
-    }
-  }
-
-  # --- Frontend (nginx) ------------------------------------------------------
-  container {
-    name   = "frontend"
-    image  = "${var.dockerhub_user}/queueless-frontend:${var.image_tag}"
-    cpu    = 0.25
-    memory = 0.5
-
-    ports {
-      port     = 80
-      protocol = "TCP"
-    }
-
-    # The image proxies /api to http://backend:5000 (a Compose service name).
-    # ACI has no service names, so point nginx at 127.0.0.1 before it starts.
-    commands = [
-      "/bin/sh", "-c",
-      "sed -i 's#http://backend:5000#http://127.0.0.1:5000#' /etc/nginx/conf.d/default.conf && exec nginx -g 'daemon off;'",
-    ]
-
-    liveness_probe {
-      http_get {
-        path   = "/healthz"
-        port   = 80
-        scheme = "http"
-      }
-      initial_delay_seconds = 10
-      period_seconds        = 30
-    }
+  source_image_reference {
+    publisher = "Canonical"
+    offer     = "ubuntu-24_04-lts"
+    sku       = "server"
+    version   = "latest"
   }
 }

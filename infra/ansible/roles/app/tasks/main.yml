@@ -1,0 +1,109 @@
+# Deploys QueueLess with docker-compose.prod.yml and the Docker Hub images —
+# the same steps Jenkinsfile.cd runs on the lab PC.
+
+- name: Check that the secrets were passed in
+  ansible.builtin.assert:
+    that:
+      - postgres_password | length > 0
+      - jwt_secret | length >= 32
+      - client_origin | length > 0
+      - "\"'\" not in postgres_password and \"'\" not in jwt_secret"
+    fail_msg: >-
+      Set POSTGRES_PASSWORD, JWT_SECRET (32+ characters, no single quotes) and
+      CLIENT_ORIGIN in the environment before running the playbook.
+    quiet: true
+  no_log: true
+
+- name: Create the app folders
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ app_dir }}"
+    - "{{ app_dir }}/database"
+    # The compose file still names build contexts. Images are never built on
+    # the server (--no-build), but empty folders keep Compose from complaining.
+    - "{{ app_dir }}/backend"
+    - "{{ app_dir }}/frontend"
+
+- name: Copy the production compose file
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../docker-compose.prod.yml"
+    dest: "{{ app_dir }}/docker-compose.prod.yml"
+    mode: "0644"
+
+- name: Copy the database schema
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../database/schema.sql"
+    dest: "{{ app_dir }}/database/schema.sql"
+    mode: "0644"
+
+- name: Write the .env file Compose reads (secrets, readable by root only)
+  ansible.builtin.template:
+    src: env.j2
+    dest: "{{ app_dir }}/.env"
+    mode: "0600"
+  no_log: true
+
+- name: Pull the images from Docker Hub
+  ansible.builtin.command:
+    cmd: docker compose -f docker-compose.prod.yml pull --quiet db backend frontend
+    chdir: "{{ app_dir }}"
+  changed_when: false
+
+- name: Start the database
+  ansible.builtin.command:
+    cmd: docker compose -f docker-compose.prod.yml up -d --wait db
+    chdir: "{{ app_dir }}"
+  register: db_up
+  changed_when: db_up.stderr is search('Created|Recreated|Started')
+
+# Postgres keeps the password from when its volume was first created. Set it
+# to the current secret every run so a changed credential cannot lock the API
+# out. Re-setting the same password is a no-op, so it never reports a change.
+- name: Sync the database password
+  ansible.builtin.command:
+    cmd: >-
+      docker compose -f docker-compose.prod.yml exec -T -e NEW_DB_PASSWORD db
+      psql -v ON_ERROR_STOP=1 -q -U postgres -d queueless
+    chdir: "{{ app_dir }}"
+    stdin: |
+      \getenv new_pw NEW_DB_PASSWORD
+      ALTER USER postgres WITH PASSWORD :'new_pw';
+  environment:
+    NEW_DB_PASSWORD: "{{ postgres_password }}"
+  changed_when: false
+  no_log: true
+
+# schema.sql is idempotent. It is mounted into the db container by the
+# compose file, so apply it from there before the new backend starts.
+- name: Apply the database schema
+  ansible.builtin.command:
+    cmd: >-
+      docker compose -f docker-compose.prod.yml exec -T db
+      psql -v ON_ERROR_STOP=1 --single-transaction -q -U postgres -d queueless
+      -f /docker-entrypoint-initdb.d/01-schema.sql
+    chdir: "{{ app_dir }}"
+  changed_when: false
+
+- name: Start or update the backend and frontend
+  ansible.builtin.command:
+    cmd: docker compose -f docker-compose.prod.yml up -d --no-build --remove-orphans --wait backend frontend
+    chdir: "{{ app_dir }}"
+  register: app_up
+  changed_when: app_up.stderr is search('Created|Recreated|Started')
+
+- name: Wait for the API to report healthy through nginx
+  ansible.builtin.uri:
+    url: http://127.0.0.1/api/health
+    return_content: true
+  register: health
+  until: health.json is defined and health.json.status == 'ok'
+  retries: 30
+  delay: 5
+
+- name: Remove old, unused images to save disk
+  ansible.builtin.command: docker image prune -f
+  register: prune
+  changed_when: "'Total reclaimed space: 0B' not in prune.stdout"
