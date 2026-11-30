@@ -1,0 +1,10 @@
+# Copy to terraform.tfvars (git-ignored) for running Terraform on your laptop.
+# Jenkins does not use this file: it sets TF_VAR_postgres_password and
+# TF_VAR_jwt_secret from Jenkins credentials.
+location       = "eastasia"
+dns_name_label = "queueless-app"
+dockerhub_user = "danit778"
+image_tag      = "latest"
+
+postgres_password = "change-me"
+jwt_secret        = "change-me-to-a-random-string-of-32-or-more-chars"

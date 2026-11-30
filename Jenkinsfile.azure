@@ -1,0 +1,183 @@
+// QueueLess — Azure CD pipeline (Jenkins declarative pipeline, Groovy).
+//
+//   CI:  GitHub -> test -> build images -> push to Docker Hub      (Jenkinsfile)
+//   CD:  Docker Hub -> Terraform -> Azure Container Instances    (this file)
+//
+// Terraform (infra/terraform) creates one ACI container group that pulls the
+// Docker Hub images and serves the app at
+//   http://<DNS_NAME_LABEL>.<AZURE_LOCATION>.azurecontainer.io
+//
+// Terraform runs inside the official hashicorp/terraform image, so nothing has
+// to be installed on the lab agent (no sudo there).
+//
+// Jenkins credentials (Secret text) needed — see docs/azure-setup.md:
+//   queueless-azure-client-id, queueless-azure-client-secret,
+//   queueless-azure-tenant-id, queueless-azure-subscription-id,
+//   queueless-postgres-password, queueless-jwt-secret
+//
+// COST: a running container group uses student credit every hour.
+// Run with ACTION=destroy after the demo.
+
+pipeline {
+  agent { label 'rootless-docker' }
+
+  options {
+    buildDiscarder(logRotator(numToKeepStr: '15'))
+    timeout(time: 30, unit: 'MINUTES')
+    disableConcurrentBuilds()
+  }
+
+  // Deploy after each successful CI build (same trigger as Jenkinsfile.cd).
+  triggers {
+    upstream(upstreamProjects: 'queueless-ci', threshold: hudson.model.Result.SUCCESS)
+  }
+
+  parameters {
+    choice(name: 'ACTION', choices: ['apply', 'plan', 'destroy'],
+      description: 'apply = deploy, plan = show changes only, destroy = delete everything in Azure (stops the cost).')
+    string(name: 'DOCKERHUB_USER', defaultValue: 'danit778',
+      description: 'Docker Hub account that holds the images.')
+    string(name: 'IMAGE_TAG', defaultValue: 'latest',
+      description: 'Image tag to deploy: latest, or an older one like jenkins-3-e4b86c8 to roll back.')
+    choice(name: 'AZURE_LOCATION', choices: ['eastasia', 'malaysiawest', 'koreacentral', 'uaenorth', 'southafricanorth'],
+      description: 'Regions allowed by the Azure for Students policy.')
+    string(name: 'DNS_NAME_LABEL', defaultValue: 'queueless-app',
+      description: 'App URL becomes http://<label>.<location>.azurecontainer.io')
+    string(name: 'TFSTATE_RG', defaultValue: 'queueless-tfstate-rg',
+      description: 'Resource group of the Terraform state storage account.')
+    string(name: 'TFSTATE_ACCOUNT', defaultValue: '',
+      description: 'Storage account that holds the Terraform state (created once, see docs/azure-setup.md).')
+  }
+
+  environment {
+    TF_IMAGE         = 'hashicorp/terraform:1.17.2'
+    TF_DIR           = 'infra/terraform'
+    TF_IN_AUTOMATION = 'true'
+    TF_INPUT         = 'false'
+
+    TF_VAR_dockerhub_user = "${params.DOCKERHUB_USER}"
+    TF_VAR_image_tag      = "${params.IMAGE_TAG}"
+    TF_VAR_location       = "${params.AZURE_LOCATION}"
+    TF_VAR_dns_name_label = "${params.DNS_NAME_LABEL}"
+
+    APP_URL = "http://${params.DNS_NAME_LABEL}.${params.AZURE_LOCATION}.azurecontainer.io"
+  }
+
+  stages {
+    stage('Checkout') {
+      steps {
+        checkout scm
+        script {
+          if (!params.TFSTATE_ACCOUNT?.trim()) {
+            error('Set TFSTATE_ACCOUNT (the Terraform state storage account) in "Build with Parameters".')
+          }
+          currentBuild.description = "${params.ACTION} ${params.IMAGE_TAG}"
+        }
+      }
+    }
+
+    stage('Terraform init') {
+      steps {
+        script {
+          withAzure {
+            tf("init -backend-config=resource_group_name=${params.TFSTATE_RG} " +
+               "-backend-config=storage_account_name=${params.TFSTATE_ACCOUNT} " +
+               "-backend-config=container_name=tfstate " +
+               "-backend-config=key=queueless-aci.tfstate")
+            tf('validate')
+          }
+        }
+      }
+    }
+
+    stage('Terraform plan') {
+      steps {
+        script {
+          withAzure {
+            tf(params.ACTION == 'destroy' ? 'plan -destroy -out=tfplan' : 'plan -out=tfplan')
+          }
+        }
+      }
+    }
+
+    stage('Terraform apply') {
+      when { expression { params.ACTION in ['apply', 'destroy'] } }
+      steps {
+        script {
+          withAzure {
+            tf('apply tfplan')
+            if (params.ACTION == 'apply') {
+              tf('output')
+            }
+          }
+        }
+      }
+    }
+
+    stage('Smoke test') {
+      when { expression { params.ACTION == 'apply' } }
+      steps {
+        // ACI pulls three images and Postgres initialises the schema on first
+        // start, so allow a few minutes.
+        sh '''
+          for i in $(seq 1 40); do
+            body=$(curl -fsS "$APP_URL/api/health" 2>/dev/null || true)
+            if echo "$body" | grep -q '"status":"ok"'; then
+              echo "$body"
+              curl -fsS -o /dev/null -w "Frontend /healthz: HTTP %{http_code}\\n" "$APP_URL/healthz"
+              echo "App is healthy at $APP_URL (attempt $i)"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "App did not become healthy in time"
+          exit 1
+        '''
+      }
+    }
+  }
+
+  post {
+    always {
+      sh 'rm -f "$TF_DIR/tfplan"'
+    }
+    success {
+      script {
+        if (params.ACTION == 'apply') {
+          echo "Deployed ${params.IMAGE_TAG} to Azure: ${env.APP_URL}"
+        } else if (params.ACTION == 'destroy') {
+          echo 'Azure resources destroyed.'
+        }
+      }
+    }
+  }
+}
+
+// Azure service principal for Terraform (read by the azurerm provider and backend),
+// plus the app secrets Terraform passes to the containers.
+def withAzure(Closure body) {
+  withCredentials([
+    string(credentialsId: 'queueless-azure-client-id',       variable: 'ARM_CLIENT_ID'),
+    string(credentialsId: 'queueless-azure-client-secret',   variable: 'ARM_CLIENT_SECRET'),
+    string(credentialsId: 'queueless-azure-tenant-id',       variable: 'ARM_TENANT_ID'),
+    string(credentialsId: 'queueless-azure-subscription-id', variable: 'ARM_SUBSCRIPTION_ID'),
+    string(credentialsId: 'queueless-postgres-password',     variable: 'TF_VAR_postgres_password'),
+    string(credentialsId: 'queueless-jwt-secret',            variable: 'TF_VAR_jwt_secret'),
+  ]) {
+    body()
+  }
+}
+
+// Run Terraform in a throw-away container. "-e NAME" without a value copies the
+// variable from this shell, so secrets never appear on the command line.
+def tf(String args) {
+  sh """
+    docker run --rm \\
+      -v "\$WORKSPACE:/work" -w "/work/\$TF_DIR" \\
+      -e TF_IN_AUTOMATION -e TF_INPUT \\
+      -e ARM_CLIENT_ID -e ARM_CLIENT_SECRET -e ARM_TENANT_ID -e ARM_SUBSCRIPTION_ID \\
+      -e TF_VAR_postgres_password -e TF_VAR_jwt_secret \\
+      -e TF_VAR_dockerhub_user -e TF_VAR_image_tag -e TF_VAR_location -e TF_VAR_dns_name_label \\
+      "\$TF_IMAGE" ${args}
+  """
+}
