@@ -1,0 +1,19 @@
+# Everything that changes per deploy comes from environment variables, so
+# Jenkins can pass its credentials without writing them to disk.
+
+app_dir: /opt/queueless
+
+dockerhub_user: "{{ lookup('ansible.builtin.env', 'DOCKERHUB_USER', default='danit778') }}"
+image_tag: "{{ lookup('ansible.builtin.env', 'IMAGE_TAG', default='latest') }}"
+backend_image: "{{ dockerhub_user }}/queueless-backend:{{ image_tag }}"
+frontend_image: "{{ dockerhub_user }}/queueless-frontend:{{ image_tag }}"
+
+# URL people open in the browser (CORS origin), from the Terraform output app_url.
+client_origin: "{{ lookup('ansible.builtin.env', 'CLIENT_ORIGIN') }}"
+
+# Secrets (Jenkins credentials queueless-postgres-password / queueless-jwt-secret).
+postgres_password: "{{ lookup('ansible.builtin.env', 'POSTGRES_PASSWORD') }}"
+jwt_secret: "{{ lookup('ansible.builtin.env', 'JWT_SECRET') }}"
+
+# The free-tier VM has 1 GiB RAM; swap keeps Postgres + Node + nginx stable.
+swap_size_mb: 2048

@@ -16,48 +16,36 @@ variable "prefix" {
 }
 
 variable "dns_name_label" {
-  description = "Public DNS label. The app is served at http://<label>.<location>.azurecontainer.io. Must be unique in the region."
+  description = "Public DNS label. The app is served at http://<label>.<location>.cloudapp.azure.com. Must be unique in the region."
   type        = string
   default     = "queueless-app"
 }
 
-# --- Images (pushed to Docker Hub by the CI pipeline) ------------------------
-
-variable "dockerhub_user" {
-  description = "Docker Hub account that holds the images."
+variable "vm_size" {
+  description = "VM size. Standard_B2ats_v2 (2 vCPU, 1 GiB) is in the free services and is offered to this subscription in eastasia."
   type        = string
-  default     = "danit778"
+  default     = "Standard_B2ats_v2"
 }
 
-variable "image_tag" {
-  description = "Image tag to deploy, e.g. latest or jenkins-3-e4b86c8."
+variable "admin_username" {
+  description = "Linux admin user that Ansible logs in as."
   type        = string
-  default     = "latest"
+  default     = "azureuser"
 }
 
-variable "dockerhub_token" {
-  description = "Optional Docker Hub access token. The images are public; a token only avoids anonymous pull rate limits."
+variable "ssh_public_key_path" {
+  description = "Public half of the SSH key that Ansible (Jenkins credential queueless-azure-ssh-key) logs in with."
   type        = string
-  default     = ""
-  sensitive   = true
+  default     = "keys/queueless_azure.pub"
 }
 
-# --- App secrets (from Jenkins credentials as TF_VAR_...) --------------------
-
-variable "postgres_password" {
-  description = "PostgreSQL password."
-  type        = string
-  sensitive   = true
-}
-
-variable "jwt_secret" {
-  description = "JWT signing secret, at least 32 characters."
-  type        = string
-  sensitive   = true
+variable "admin_cidrs" {
+  description = "CIDRs allowed to reach SSH (port 22). Jenkins passes the lab PC's public IP, e.g. [\"203.0.113.10/32\"]."
+  type        = list(string)
 
   validation {
-    condition     = length(var.jwt_secret) >= 32
-    error_message = "jwt_secret must be at least 32 characters."
+    condition     = length(var.admin_cidrs) > 0 && alltrue([for c in var.admin_cidrs : can(cidrhost(c, 0)) && c != "0.0.0.0/0"])
+    error_message = "Give at least one real CIDR such as \"203.0.113.10/32\". Opening SSH to 0.0.0.0/0 is not allowed."
   }
 }
 

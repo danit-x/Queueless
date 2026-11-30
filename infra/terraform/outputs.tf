@@ -1,5 +1,15 @@
+output "public_ip" {
+  description = "Public IP of the VM. Ansible connects to it over SSH."
+  value       = azurerm_public_ip.app.ip_address
+}
+
+output "admin_username" {
+  description = "User Ansible logs in as."
+  value       = var.admin_username
+}
+
 output "app_url" {
-  description = "Public URL of QueueLess."
+  description = "Public URL of QueueLess (also the CORS origin)."
   value       = local.app_url
 }
 
@@ -8,15 +18,7 @@ output "health_url" {
   value       = "${local.app_url}/api/health"
 }
 
-output "public_ip" {
-  description = "Public IP of the container group (changes when the group is recreated; the DNS name does not)."
-  value       = azurerm_container_group.app.ip_address
-}
-
-output "deployed_images" {
-  description = "Images that are running."
-  value = {
-    backend  = "${var.dockerhub_user}/queueless-backend:${var.image_tag}"
-    frontend = "${var.dockerhub_user}/queueless-frontend:${var.image_tag}"
-  }
+output "ssh_command" {
+  description = "How to log in by hand."
+  value       = "ssh -i ~/.ssh/queueless_azure ${var.admin_username}@${azurerm_public_ip.app.ip_address}"
 }

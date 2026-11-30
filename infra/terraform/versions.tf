@@ -21,7 +21,8 @@ provider "azurerm" {
   # Jenkins logs in with a service principal through the ARM_CLIENT_ID,
   # ARM_CLIENT_SECRET, ARM_TENANT_ID and ARM_SUBSCRIPTION_ID environment
   # variables. On a laptop, `az login` is enough.
-  # Microsoft.ContainerInstance is registered once by hand, so the service
-  # principal does not need subscription-wide rights to register providers.
+  # Microsoft.Compute, Microsoft.Network and Microsoft.Storage are registered
+  # once by hand (docs/azure-setup.md), so Terraform does not try to register
+  # every Azure provider on each run.
   resource_provider_registrations = "none"
 }

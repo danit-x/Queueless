@@ -1,0 +1,21 @@
+# Turns a fresh Ubuntu VM (created by infra/terraform) into a running QueueLess.
+#
+#   ansible-playbook -i "<vm-ip>," -u azureuser --private-key <key> site.yml
+#
+# Secrets and image names come from environment variables (see group_vars/all.yml).
+# Running it twice in a row changes nothing the second time (idempotent).
+- name: Configure the QueueLess server
+  hosts: all
+  become: true
+
+  pre_tasks:
+    - name: Wait until the new VM accepts SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 600
+
+    - name: Gather facts
+      ansible.builtin.setup:
+
+  roles:
+    - docker
+    - app

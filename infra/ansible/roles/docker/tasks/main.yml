@@ -1,0 +1,62 @@
+# Installs Docker Engine and the Compose v2 plugin from the Ubuntu archive,
+# and adds a swap file (the free-tier VM has only 1 GiB RAM).
+
+# --- Swap --------------------------------------------------------------------
+
+- name: Check for an existing swap file
+  ansible.builtin.stat:
+    path: /swapfile
+  register: swapfile
+
+- name: Create the swap file
+  ansible.builtin.command: "fallocate -l {{ swap_size_mb }}M /swapfile"
+  when: not swapfile.stat.exists
+  register: swap_created
+
+- name: Restrict swap file permissions
+  ansible.builtin.file:
+    path: /swapfile
+    mode: "0600"
+
+- name: Format the swap file
+  ansible.builtin.command: mkswap /swapfile
+  when: swap_created is changed
+
+- name: Check whether swap is active
+  ansible.builtin.command: swapon --show=NAME --noheadings
+  register: swap_active
+  changed_when: false
+
+- name: Turn swap on
+  ansible.builtin.command: swapon /swapfile
+  when: "'/swapfile' not in swap_active.stdout"
+
+- name: Keep swap on after reboot
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    line: "/swapfile none swap sw 0 0"
+
+# --- Docker ------------------------------------------------------------------
+
+- name: Install Docker Engine and the Compose plugin
+  ansible.builtin.apt:
+    name:
+      - docker.io
+      - docker-compose-v2
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+    # A new VM runs unattended-upgrades on first boot and holds the apt lock.
+    lock_timeout: 600
+
+- name: Start Docker now and on boot
+  ansible.builtin.service:
+    name: docker
+    state: started
+    enabled: true
+
+- name: Let the admin user run docker without sudo (for manual checks)
+  ansible.builtin.user:
+    name: "{{ ansible_user }}"
+    groups: docker
+    append: true
