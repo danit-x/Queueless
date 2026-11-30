@@ -11,3 +11,15 @@ npm-debug.log*
 .vscode/
 .idea/
 
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+crash.*.log
+*.tfplan
+tfplan
+backend.hcl
