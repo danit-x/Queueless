@@ -45,7 +45,7 @@ pipeline {
       description: 'App URL becomes http://<label>.<location>.azurecontainer.io')
     string(name: 'TFSTATE_RG', defaultValue: 'queueless-tfstate-rg',
       description: 'Resource group of the Terraform state storage account.')
-    string(name: 'TFSTATE_ACCOUNT', defaultValue: '',
+    string(name: 'TFSTATE_ACCOUNT', defaultValue: 'queuelesstfstate23007',
       description: 'Storage account that holds the Terraform state (created once, see docs/azure-setup.md).')
   }
 

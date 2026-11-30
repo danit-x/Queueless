@@ -2,6 +2,6 @@
 #   terraform init -backend-config=backend.hcl
 # Jenkins passes the same values with -backend-config=key=value flags.
 resource_group_name  = "queueless-tfstate-rg"
-storage_account_name = "queuelesstfstate<suffix>"
+storage_account_name = "queuelesstfstate23007"
 container_name       = "tfstate"
 key                  = "queueless-aci.tfstate"
