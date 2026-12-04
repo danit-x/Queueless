@@ -115,9 +115,14 @@ resource "azurerm_linux_virtual_machine" "app" {
   network_interface_ids           = [azurerm_network_interface.app.id]
   tags                            = var.tags
 
-  admin_ssh_key {
-    username   = var.admin_username
-    public_key = file(var.ssh_public_key_path)
+  # One block per trusted key: the laptop key and the lab PC key (the one in
+  # the Jenkins credential queueless-azure-ssh-key).
+  dynamic "admin_ssh_key" {
+    for_each = var.ssh_public_key_paths
+    content {
+      username   = var.admin_username
+      public_key = file(admin_ssh_key.value)
+    }
   }
 
   # 64 GiB Premium SSD = a P6 disk, which the free services cover.

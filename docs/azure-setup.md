@@ -36,7 +36,7 @@ The student subscription only allows `malaysiawest`, `eastasia`, `koreacentral`,
 | Resource providers registered | `Microsoft.Compute`, `Microsoft.Network`, `Microsoft.Storage`, `Microsoft.ContainerInstance` |
 | Terraform state storage | account `queuelesstfstate23007`, resource group `queueless-tfstate-rg`, container `tfstate`, key `queueless-vm.tfstate` |
 | Service principal | `queueless-jenkins`, Contributor on the subscription. Its values are in `queueless-jenkins-sp.json` in the laptop's home folder (never commit it). |
-| VM SSH key | private `~/.ssh/queueless_azure` on the laptop, public `infra/terraform/keys/queueless_azure.pub` |
+| VM SSH keys | laptop: private `~/.ssh/queueless_azure`, public `infra/terraform/keys/queueless_azure.pub`. Lab PC: private `~/.ssh/queueless_azure_lab` (also stored in the Jenkins credential `queueless-azure-ssh-key`), public `infra/terraform/keys/queueless_azure_lab.pub`. The VM trusts both. |
 
 To repeat any of this on another machine, see "Recreating the one-time setup" below.
 

@@ -33,10 +33,10 @@ variable "admin_username" {
   default     = "azureuser"
 }
 
-variable "ssh_public_key_path" {
-  description = "Public half of the SSH key that Ansible (Jenkins credential queueless-azure-ssh-key) logs in with."
-  type        = string
-  default     = "keys/queueless_azure.pub"
+variable "ssh_public_key_paths" {
+  description = "Public SSH keys allowed to log in as the admin user. keys/queueless_azure.pub is the laptop key (~/.ssh/queueless_azure); keys/queueless_azure_lab.pub is the lab PC key (~/.ssh/queueless_azure_lab), whose private half is the Jenkins credential queueless-azure-ssh-key that Ansible uses."
+  type        = list(string)
+  default     = ["keys/queueless_azure.pub", "keys/queueless_azure_lab.pub"]
 }
 
 variable "admin_cidrs" {
