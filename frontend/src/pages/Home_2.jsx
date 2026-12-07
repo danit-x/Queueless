@@ -24,7 +24,7 @@ export default function Home() {
         <img className="hm-queue-art" src={queueWatermark} alt="" aria-hidden="true" />
         <div className="hm-hero-text">
           <h1>
-            Skip the line,
+            hhkjje line,
             <br />
             not your turn.
           </h1>
